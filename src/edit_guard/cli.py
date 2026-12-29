@@ -5,6 +5,10 @@ import json
 import os
 import shutil
 import sys
+import tempfile
+import math
+
+from . import __version__
 
 from . import guard
 from . import inject
@@ -20,13 +24,16 @@ def _hook_input():
         return {}
 
 
-def _tool_path(tool_name, tool_input):
+def _tool_path(tool_name, tool_input, cwd=None):
     if not isinstance(tool_input, dict):
         return None
-    for key in ("file_path", "path", "file", "filename"):
+    for key in ("file_path", "notebook_path", "path", "file", "filename"):
         v = tool_input.get(key)
-        if v:
-            return os.path.abspath(os.path.expanduser(str(v)))
+        if isinstance(v, str) and v:
+            v = os.path.expanduser(v)
+            if not os.path.isabs(v) and isinstance(cwd, str) and cwd:
+                v = os.path.join(cwd, v)
+            return os.path.realpath(v)
     return None
 
 
@@ -39,10 +46,10 @@ def cmd_hook(args):
     try:
         data = _hook_input()
         tool = data.get("tool_name", "")
-        session = str(data.get("session_id", "") or "unknown")
+        session = str(data.get("session_id") or data.get("transcript_path") or "unknown")
         if tool not in guard.WATCHED:
             return 0
-        path = _tool_path(tool, data.get("tool_input"))
+        path = _tool_path(tool, data.get("tool_input"), data.get("cwd"))
         if not path:
             return 0
 
@@ -59,10 +66,10 @@ def cmd_hook(args):
             return 0
 
         allowed, reason = guard.check(session, path)
-        guard.record(session, tool, path, guard.digest_of(path))
         if not allowed:
             sys.stderr.write(reason + "\n")
             return 2
+        guard.record(session, tool, path, guard.digest_of(path))
         return 0
     except Exception:
         return 0  # fail open, always
@@ -91,56 +98,89 @@ ALL_SNIPPETS = (
 )
 
 
+INJECT_SNIPPET = {
+    "hooks": [{"type": "command", "command": "edit-guard inject --session-start"}],
+}
+
+
 def cmd_install(args):
-    """Merge the hook into ~/.claude/settings.json (with backup)."""
+    """Merge hooks into settings, preserving invalid files and backups."""
     sp = _settings_path()
+    exists = os.path.exists(sp)
     settings = {}
-    if os.path.exists(sp):
+    if exists:
         try:
-            with open(sp, "r", encoding="utf-8") as fh:
+            with open(sp, "r", encoding="utf-8-sig") as fh:
                 settings = json.load(fh)
-            if not isinstance(settings, dict):
-                settings = {}
         except Exception as e:
             print("Could not parse %s: %s" % (sp, e), file=sys.stderr)
             return 1
-        bak = sp + ".bak"
-        try:
-            shutil.copy2(sp, bak)
-            print("Backed up %s -> %s" % (sp, bak))
-        except OSError as e:
-            print("Backup failed: %s" % e, file=sys.stderr)
+    if not isinstance(settings, dict):
+        print("Invalid settings: root must be an object", file=sys.stderr)
+        return 1
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        print("Invalid settings: hooks must be an object", file=sys.stderr)
+        return 1
+    snippets = list(ALL_SNIPPETS)
+    if getattr(args, "with_inject", False):
+        snippets.append(("SessionStart", INJECT_SNIPPET))
+    for hook_type in ("PreToolUse", "PostToolUse", "SessionStart"):
+        if hook_type in hooks and not isinstance(hooks[hook_type], list):
+            print("Invalid settings: %s must be a list" % hook_type, file=sys.stderr)
             return 1
 
-    hooks = settings.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = {}
-        settings["hooks"] = hooks
-
     def present(entries, snippet):
-        return any(
-            h.get("matcher") == snippet["matcher"]
-            and any("edit-guard" in (x.get("command", "") or "")
-                    for x in h.get("hooks", []))
-            for h in entries if isinstance(h, dict))
+        target = snippet["hooks"][0]["command"]
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("matcher", "") != snippet.get("matcher", ""):
+                continue
+            commands = entry.get("hooks")
+            if not isinstance(commands, list):
+                continue
+            for hook in commands:
+                if isinstance(hook, dict) and hook.get("command") == target:
+                    return True
+        return False
 
+    settings["hooks"] = hooks
     added = 0
-    for hook_type, snippet in ALL_SNIPPETS:
-        entries = hooks.get(hook_type)
-        if not isinstance(entries, list):
-            entries = []
-            hooks[hook_type] = entries
-        if present(entries, snippet):
-            continue
-        entries.append(snippet)
-        added += 1
-
-    os.makedirs(os.path.dirname(sp), exist_ok=True)
-    with open(sp, "w", encoding="utf-8") as fh:
-        json.dump(settings, fh, indent=2)
-        fh.write("\n")
+    for hook_type, snippet in snippets:
+        entries = hooks.setdefault(hook_type, [])
+        if not present(entries, snippet):
+            entries.append(snippet)
+            added += 1
+    temp = None
+    try:
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        if exists:
+            bak = sp + ".bak"
+            suffix = 0
+            while True:
+                candidate = bak if suffix == 0 else bak + ".%d" % suffix
+                try:
+                    fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    os.close(fd)
+                    break
+                except FileExistsError:
+                    suffix += 1
+            shutil.copy2(sp, candidate)
+            print("Backed up %s -> %s" % (sp, candidate))
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(sp), delete=False) as fh:
+            temp = fh.name
+            json.dump(settings, fh, indent=2)
+            fh.write("\n")
+        if exists:
+            os.chmod(temp, os.stat(sp).st_mode & 0o7777)
+        os.replace(temp, sp)
+    except OSError as e:
+        print("Install failed: %s" % e, file=sys.stderr)
+        return 1
+    finally:
+        if temp and os.path.exists(temp):
+            os.unlink(temp)
     print("Installed edit-guard hooks into %s (%d added, %d already present)."
-          % (sp, added, len(ALL_SNIPPETS) - added))
+          % (sp, added, len(snippets) - added))
     print("Restart Claude Code for the hooks to take effect.")
     return 0
 
@@ -162,15 +202,38 @@ def cmd_inject(args):
 
 
 def cmd_log(args):
+    if args.limit <= 0:
+        return 0
+    import datetime
+
+    def timestamp(entry):
+        try:
+            value = float(entry.get("ts", 0))
+            if not math.isfinite(value):
+                return 0.0
+            datetime.datetime.fromtimestamp(value)
+            return value
+        except (TypeError, ValueError, OverflowError, OSError):
+            return 0.0
+
     entries = guard._read_log()
-    entries.sort(key=lambda e: e.get("ts", 0))
+    entries.sort(key=timestamp)
     for e in entries[-args.limit:]:
-        import datetime
-        ts = datetime.datetime.fromtimestamp(e.get("ts", 0)).strftime("%m-%d %H:%M:%S")
+        ts = datetime.datetime.fromtimestamp(timestamp(e)).strftime("%m-%d %H:%M:%S")
         print("%s  %-12s %-10s %s" % (
             ts, str(e.get("session", ""))[:12],
-            e.get("tool", ""), e.get("path", "")))
+            str(e.get("tool", "")), str(e.get("path", ""))))
     return 0
+
+
+def positive_int(value):
+    try:
+        number = int(value)
+        if number > 0:
+            return number
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("must be a positive integer")
 
 
 def cmd_status(args):
@@ -184,6 +247,7 @@ def build_parser():
     p = argparse.ArgumentParser(
         prog="edit-guard",
         description="Block stale concurrent edits across agent sessions.")
+    p.add_argument("--version", action="version", version="%(prog)s " + __version__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     ph = sub.add_parser("hook", help="Run as a Claude Code PreToolUse hook.")
@@ -195,10 +259,11 @@ def build_parser():
     ph.set_defaults(func=cmd_hook)
 
     pi = sub.add_parser("install", help="Install into ~/.claude/settings.json.")
+    pi.add_argument("--with-inject", action="store_true", help="Also install the SessionStart inject hook.")
     pi.set_defaults(func=cmd_install)
 
     pl = sub.add_parser("log", help="Show recent guarded file events.")
-    pl.add_argument("--limit", type=int, default=20)
+    pl.add_argument("--limit", type=positive_int, default=20)
     pl.set_defaults(func=cmd_log)
 
     ps = sub.add_parser("status", help="Show state and config paths.")
@@ -215,7 +280,7 @@ def build_parser():
     pinj.add_argument("--decisions-file", default=None, metavar="FILE",
                       help="DECISIONS.md path (default: ./DECISIONS.md; "
                            "pass '' to disable).")
-    pinj.add_argument("--max-chars", type=int, default=inject.DEFAULT_MAX_CHARS,
+    pinj.add_argument("--max-chars", type=positive_int, default=inject.DEFAULT_MAX_CHARS,
                       help="Maximum output size (default: %(default)s).")
     pinj.set_defaults(func=cmd_inject)
     return p
