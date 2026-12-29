@@ -107,6 +107,8 @@ def summarize(path, budget):
 
 def render(adr_dir=None, decisions_file=None, max_chars=DEFAULT_MAX_CHARS):
     """Build the inject snippet. Returns "" when there is nothing to inject."""
+    if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars <= 0:
+        return ""
     try:
         return _render_inner(adr_dir, decisions_file, max_chars)
     except Exception:
@@ -124,6 +126,6 @@ def _render_inner(adr_dir, decisions_file, max_chars):
     if not bullets:
         return ""
     out = header + "\n\n" + "\n".join(bullets)
-    if len(out) > max_chars and max_chars > 1:
+    if len(out) > max_chars:
         out = out[:max_chars - 1].rstrip() + "\u2026"
     return out
