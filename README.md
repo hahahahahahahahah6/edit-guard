@@ -11,7 +11,7 @@ changes it, and A then edits on the old assumption."* edit-guard watches every
 and blocks the write when the file moved on without you — telling the agent to
 re-read first.
 
-Zero dependencies. Python standard library only. Everything stays local.
+Version 0.3.0. Zero dependencies. Python 3.9 or newer, standard library only. Everything stays local.
 
 ## Two halves: block stale edits, inject old decisions
 
@@ -30,7 +30,8 @@ edit-guard is one tool with two complementary moves — defense and offense:
 project's `docs/adr/*.md` (or `adr/`) and `DECISIONS.md` — one bullet per
 decision: title, status, and the gist of the `## Decision` section. Claude
 Code adds a `SessionStart` hook's stdout to the session context automatically,
-so merge this into `~/.claude/settings.json`:
+so run `edit-guard install --with-inject` to install it alongside the three
+guard hooks, or merge this into `~/.claude/settings.json`:
 
 ```json
 {
@@ -51,7 +52,7 @@ Tuning flags:
 - `--adr-dir DIR` — use this directory instead of `docs/adr`/`adr`
 - `--decisions-file FILE` — use this file instead of `./DECISIONS.md`
   (pass an empty string to disable it)
-- `--max-chars N` — cap the output size (default 4000)
+- `--max-chars N` — cap the output size at a positive number of characters (default 4000)
 
 With no decision files present, the command prints nothing and exits 0 —
 a repo without ADRs gets no noise in its session context.
@@ -96,6 +97,10 @@ first, never clobbering your existing settings):
   your own consecutive edits from looking stale)
 - `PreToolUse` on `Read` → `edit-guard hook --observe` (records what you saw, never blocks)
 
+Use `edit-guard install --with-inject` to add the SessionStart hook too. Both
+forms are idempotent. Existing settings are backed up to a unique backup path.
+Run `edit-guard --version` to show the installed version.
+
 Restart Claude Code afterwards. That's it — no MCP server, no daemon, no
 accounts.
 
@@ -107,9 +112,17 @@ write a file:
 
 1. Hash the file's current content (sha256; mtime+size for files over 50 MB).
 2. Compare against the digest **that session** last saw for that path.
-3. If it changed **and** another session touched the file in between → block
+3. If it changed **and** another session wrote the file after your last observation in log order → block
    (exit 2) with: *"Stale edit blocked: '…' changed since you last saw it
    (last modified by session '…'). Re-read the file before editing."*
+
+A blocked attempt does not update what the session has seen: retrying alone
+stays blocked. Read the changed file through the hook before retrying.
+
+`NotebookEdit` uses `notebook_path`. Paths are canonicalized through symlinks
+and `..`; relative paths use the payload `cwd` when provided. If `session_id`
+is missing or empty, `transcript_path` identifies the session, falling back
+to `unknown` only when both are missing. Only regular files are hashed.
 
 Same-session rewrites, new files, and files only you touched are always
 allowed. The hook **fails open**: any internal error (corrupt log, unreadable
@@ -118,7 +131,7 @@ file, malformed input) means "allow".
 Inspect what's being tracked:
 
 ```bash
-edit-guard log            # recent guarded file events
+edit-guard log --limit 20 # recent guarded file events; limit must be positive
 edit-guard status         # state dir / log / settings paths
 ```
 
@@ -128,8 +141,9 @@ edit-guard status         # state dir / log / settings paths
   session last *saw through the hook*. Edits made outside any hooked session
   (your editor, a script) are treated as your own session's drift and allowed.
 - **Not a lock.** This is advisory staleness detection, not mutual exclusion.
-  Two sessions can still race within the same second; the loser is blocked,
-  the winner wins.
+  Concurrent checks and writes can still race; log order determines blame
+  for observations that have been recorded, even when timestamps tie or skew.
+  Pruning can also overlap concurrent appends, so the log is not a lock.
 - **Digest, not semantics.** A reformat that changes bytes but not meaning
   still counts as "changed" and can block you. Re-read and retry.
 - **Hook protocol is undocumented.** The PreToolUse stdin shape (`session_id`,
@@ -148,6 +162,8 @@ python3 -m unittest discover -s tests
 
 ## Changelog
 
+- **0.3.0** — harden stale-edit checks, path and session identity, install,
+  logging, and injection limits; optionally install the SessionStart hook.
 - **0.2.0** — new `edit-guard inject --session-start`: summarize
   `docs/adr/*.md` / `adr/` / `DECISIONS.md` into session context via a
   Claude Code `SessionStart` hook (offense to complement the pre-edit
