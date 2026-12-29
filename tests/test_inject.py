@@ -81,6 +81,13 @@ class TestInject(CwdTestCase):
         out = inject.render(max_chars=1000)
         self.assertLessEqual(len(out), 1000)
 
+    def test_all_small_and_invalid_budgets(self):
+        self.in_repo({"docs/adr/0001.md": ADR_ONE})
+        for budget in range(1, 300):
+            self.assertLessEqual(len(inject.render(max_chars=budget)), budget)
+        for budget in (0, -1, None, "100", 1.5):
+            self.assertEqual(inject.render(max_chars=budget), "")
+
     def test_adr_dir_override(self):
         self.in_repo({"custom/0001-x.md": ADR_ONE})
         self.assertEqual(inject.render(), "")  # default dirs miss custom/
