@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edit-guard"
-version = "0.2.0"
+version = "0.3.0"
 description = "A Claude Code hook combo: block stale concurrent edits (pre-edit) + inject recorded decisions into new sessions (session-start)"
 readme = "README.md"
 requires-python = ">=3.9"
