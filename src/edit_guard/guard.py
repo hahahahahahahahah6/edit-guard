@@ -15,6 +15,8 @@ Everything fails open: any unexpected error means "allow".
 import hashlib
 import json
 import os
+import stat
+import tempfile
 import time
 
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
@@ -27,9 +29,10 @@ MAX_HASH_BYTES = 50 * 1024 * 1024
 
 
 def state_dir():
-    return os.environ.get(
-        "EDIT_GUARD_DIR",
-        os.path.join(os.path.expanduser("~"), ".config", "edit-guard"))
+    value = os.environ.get("EDIT_GUARD_DIR", "")
+    if not value.strip():
+        value = os.path.join("~", ".config", "edit-guard")
+    return os.path.expanduser(value)
 
 
 def log_path():
@@ -39,12 +42,14 @@ def log_path():
 def digest_of(path):
     """sha256 of file contents; falls back to mtime+size for huge files."""
     try:
-        size = os.path.getsize(path)
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        size = st.st_size
     except OSError:
         return None
     try:
         if size > MAX_HASH_BYTES:
-            st = os.stat(path)
             return "stat:%d:%d" % (st.st_mtime_ns, st.st_size)
         h = hashlib.sha256()
         with open(path, "rb") as fh:
@@ -85,23 +90,35 @@ def _prune_if_needed():
         return
     if len(lines) <= MAX_LOG_LINES:
         return
+    temp = None
     try:
-        with open(p, "w", encoding="utf-8") as fh:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=os.path.dirname(p), delete=False) as fh:
+            temp = fh.name
             fh.writelines(lines[-PRUNE_KEEP:])
+        os.replace(temp, p)
     except OSError:
         pass
+    finally:
+        if temp and os.path.exists(temp):
+            os.unlink(temp)
 
 
 def record(session_id, tool, path, digest):
     """Append an observation. Never raises."""
     try:
         os.makedirs(state_dir(), exist_ok=True)
+        path = os.path.realpath(os.path.expanduser(path))
         entry = {"ts": time.time(), "session": session_id,
                  "tool": tool, "path": path, "digest": digest}
-        with open(log_path(), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry) + "\n")
+        line = (json.dumps(entry) + "\n").encode("utf-8")
+        fd = os.open(log_path(), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o666)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
         _prune_if_needed()
-    except OSError:
+    except Exception:
         pass
 
 
@@ -111,7 +128,7 @@ def check(session_id, path):
     Returns (allowed: bool, reason: str). Never raises.
     """
     try:
-        return _check_inner(session_id, path)
+        return _check_inner(session_id, os.path.realpath(os.path.expanduser(path)))
     except Exception:
         return True, ""  # fail open
 
@@ -125,10 +142,11 @@ def _check_inner(session_id, path):
 
     # Pass 1: my most recent observation of this path.
     mine = None
-    for e in entries:
+    mine_index = -1
+    for index, e in enumerate(entries):
         if e.get("session") == session_id:
-            if mine is None or e.get("ts", 0) > mine.get("ts", 0):
-                mine = e
+            mine = e
+            mine_index = index
 
     if mine is None:
         # I have never seen this file; someone else may have. First write
@@ -142,14 +160,9 @@ def _check_inner(session_id, path):
     # Pass 2: another session's *write* newer than my last observation.
     # Reads can never modify the file, so they are not blame candidates.
     other_newer = None
-    for e in entries:
-        if e.get("session") == session_id:
-            continue
-        if e.get("tool") not in WRITE_TOOLS:
-            continue
-        if e.get("ts", 0) > mine.get("ts", 0):
-            if other_newer is None or e.get("ts", 0) > other_newer.get("ts", 0):
-                other_newer = e
+    for e in entries[mine_index + 1:]:
+        if e.get("session") != session_id and e.get("tool") in WRITE_TOOLS:
+            other_newer = e
 
     if other_newer is not None:
         other = other_newer.get("session", "another session")
